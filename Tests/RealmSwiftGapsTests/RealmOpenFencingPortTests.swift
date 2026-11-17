@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 import RealmSwift
 import XCTest
@@ -692,3 +693,5 @@ extension RealmOpenFencingPortTests {
         await app.cohortReleaseAll()
     }
 }
+
+#endif

@@ -14,6 +14,8 @@ let package = Package(
     ],
     dependencies: [
 //        .package(url: "https://github.com/lake-of-fire/RealmBinary.git", branch: "main"),
+        // The private begin-ticket/version-witness contract is reviewed against
+        // this Main SDK fork. Requalify ownership before changing its revision.
         .package(url: "https://github.com/aehlke/realm-swift.git", revision: "942d071312a56e12f320e4a12dfd05dadde67a55"),
     ],
     targets: [
@@ -25,6 +27,9 @@ let package = Package(
             ]),
         .testTarget(
             name: "RealmSwiftGapsTests",
-            dependencies: ["RealmSwiftGaps"]),
+            dependencies: [
+                "RealmSwiftGaps",
+                .product(name: "RealmSwift", package: "realm-swift"),
+            ]),
     ]
 )
