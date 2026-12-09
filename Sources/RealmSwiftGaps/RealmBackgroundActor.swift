@@ -35,12 +35,17 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     private var openObserver: (@Sendable (RealmCacheOpenEvent) async -> Void)?
     
     public var cachedRealms = [String: RealmSwift.Realm]()
+    private struct PendingRealmOpen {
+        let id: UUID
+        let task: Task<String, Error>
+    }
+
     // Realm's async actor-bound initializer suspends while the file/group is
     // opened.  A second caller can therefore enter this actor before the
     // first open has populated `cachedRealms`.  Keep the in-flight open on
     // the actor so startup callers share one initialization instead of
     // concurrently opening the same in-memory group.
-    private var pendingRealmOpens = [String: Task<String, Error>]()
+    private var pendingRealmOpens = [String: PendingRealmOpen]()
     
     public func getCachedRealm(key: String) async -> Realm? {
         return cachedRealms[key]
@@ -53,58 +58,88 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     public func cachedRealm(
         for configuration: Realm.Configuration
     ) async throws -> RealmSwift.Realm {
-        let key = realmCacheKey(for: configuration)
-        if let cachedRealm = cachedRealms[key] {
-            return cachedRealm
-        }
+        while true {
+            let key = realmCacheKey(for: configuration)
+            if let cachedRealm = cachedRealms[key] {
+                return cachedRealm
+            }
 
-        // A missing file may appear while its first open is suspended,
-        // changing the completed cache key. Coalesce that first creation by
-        // path, but keep existing-file opens keyed by resource ID so a file
-        // replaced during an open does not share the old file's Realm.
-        let pendingKey = realmCacheKey(
-            for: configuration, includingFileResourceIdentifier: false
-        )
-        if let pendingOpen = pendingRealmOpens[key]
-            ?? pendingRealmOpens[pendingKey] {
-            if let openObserver {
-                await openObserver(.joinedPendingOpen)
+            // A missing file may appear while its first open is suspended,
+            // changing the completed cache key. Coalesce that first creation by
+            // path, but keep existing-file opens keyed by resource ID so a file
+            // replaced during an open does not share the old file's Realm.
+            let pendingKey = realmCacheKey(
+                for: configuration, includingFileResourceIdentifier: false
+            )
+            if let pendingOpen = pendingRealmOpens[key]
+                ?? pendingRealmOpens[pendingKey] {
+                if let openObserver {
+                    await openObserver(.joinedPendingOpen)
+                }
+                do {
+                    let openedKey = try await pendingOpen.task.value
+                    try Task.checkCancellation()
+                    if let openObserver {
+                        await openObserver(.waiterResolvedPendingOpen)
+                    }
+                    return try realmForCompletedOpen(key: openedKey, configuration: configuration)
+                } catch is CancellationError {
+                    // Preserve `@TaskLocal` execution protection for the initiator
+                    // while letting an uncancelled waiter retry under its own lease
+                    // if the initiator's lease expired or was denied.
+                    try Task.checkCancellation()
+                    continue
+                }
             }
-            let openedKey = try await pendingOpen.value
-            if let openObserver {
-                await openObserver(.waiterResolvedPendingOpen)
+
+            let opensMissingFile = configuration.fileURL.map {
+                !FileManager.default.fileExists(atPath: $0.standardizedFileURL.path)
+            } ?? false
+            let openKey = opensMissingFile ? pendingKey : key
+            let openID = UUID()
+
+            // Publish on the owning actor while inheriting the initiator's
+            // `@TaskLocal` execution protection and retaining only a key in the
+            // completed Task so evicted Realm instances are not held alive.
+            let pendingTask = Task { () throws -> String in
+                defer {
+                    if self.pendingRealmOpens[openKey]?.id == openID {
+                        self.pendingRealmOpens.removeValue(forKey: openKey)
+                    }
+                }
+                return try await self.openAndCacheRealmOnActor(
+                    configuration: configuration,
+                    expectedKey: key,
+                    opensMissingFile: opensMissingFile
+                )
             }
+            pendingRealmOpens[openKey] = PendingRealmOpen(id: openID, task: pendingTask)
+
+            let openedKey = try await pendingTask.value
+            try Task.checkCancellation()
             return try realmForCompletedOpen(key: openedKey, configuration: configuration)
         }
+    }
 
-        let opensMissingFile = configuration.fileURL.map {
-            !FileManager.default.fileExists(atPath: $0.standardizedFileURL.path)
-        } ?? false
-        let openKey = opensMissingFile ? pendingKey : key
-
-        // Publish on the owning actor. A completed Task retains only a key,
-        // never a live Realm that can outlast eviction or file replacement.
-        let pendingOpen = Task { () throws -> String in
-            let realm = try await RealmWriteExecutionProtection.openRealm(configuration: configuration, actor: self)
-            if let openObserver {
-                await openObserver(.openedBeforePublication)
-            }
-            // First creation changes the identity, but an existing file must
-            // still match the identity captured before the suspended open.
-            let openedKey = realmCacheKey(for: configuration)
-            guard opensMissingFile || openedKey == key else {
-                throw RealmBackgroundActorError.realmFileChangedDuringOpen
-            }
-            if cachedRealms[openedKey] == nil {
-                cachedRealms[openedKey] = realm
-            }
-            return openedKey
+    private func openAndCacheRealmOnActor(
+        configuration: Realm.Configuration,
+        expectedKey: String,
+        opensMissingFile: Bool
+    ) async throws -> String {
+        let realm = try await RealmWriteExecutionProtection.openRealm(configuration: configuration, actor: self)
+        if let openObserver {
+            await openObserver(.openedBeforePublication)
         }
-        pendingRealmOpens[openKey] = pendingOpen
-        defer { pendingRealmOpens.removeValue(forKey: openKey) }
-
-        let openedKey = try await pendingOpen.value
-        return try realmForCompletedOpen(key: openedKey, configuration: configuration)
+        // First creation changes the identity, but an existing file must
+        // still match the identity captured before the suspended open.
+        let openedKey = realmCacheKey(for: configuration)
+        guard opensMissingFile || openedKey == expectedKey else {
+            throw RealmBackgroundActorError.realmFileChangedDuringOpen
+        }
+        if cachedRealms[openedKey] == nil {
+            cachedRealms[openedKey] = realm
+        }
+        return openedKey
     }
 
     public func cachedRealm(
@@ -153,11 +188,33 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     /// or coordinate another actor/process. An active transaction is never evicted.
     @discardableResult
     public func removeCachedRealm(for configuration: Realm.Configuration) -> Bool {
-        let key = realmCacheKey(for: configuration)
-        guard let realm = cachedRealms[key], !realm.isInWriteTransaction else { return false }
-        cachedRealms.removeValue(forKey: key)
-        realm.invalidate()
-        return true
+        let exactKey = realmCacheKey(for: configuration)
+        if configuration.fileURL == nil {
+            guard let realm = cachedRealms[exactKey], !realm.isInWriteTransaction else { return false }
+            cachedRealms.removeValue(forKey: exactKey)
+            realm.invalidate()
+            return true
+        }
+        let targetConfigKey = realmCacheKey(for: configuration, includingFileResourceIdentifier: false)
+        let matchingKeys = cachedRealms.keys.filter { cachedKey in
+            if cachedKey == exactKey { return true }
+            guard let cachedRealm = cachedRealms[cachedKey] else { return false }
+            return realmCacheKey(
+                for: cachedRealm.configuration,
+                includingFileResourceIdentifier: false
+            ) == targetConfigKey
+        }
+        guard !matchingKeys.isEmpty else { return false }
+        var removedAny = false
+        for matchingKey in matchingKeys {
+            guard let realm = cachedRealms[matchingKey], !realm.isInWriteTransaction else {
+                continue
+            }
+            cachedRealms.removeValue(forKey: matchingKey)
+            realm.invalidate()
+            removedAny = true
+        }
+        return removedAny
     }
 
     public func run(_ operation: @escaping () async throws -> Void) async {

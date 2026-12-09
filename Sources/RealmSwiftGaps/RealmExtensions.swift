@@ -175,6 +175,19 @@ public extension Object {
         switch pkType {
         case .UUID:
             return (pkValue as? UUID)?.uuidString
+        case .int:
+            if let intValue = pkValue as? Int {
+                return String(intValue)
+            }
+            if let int64Value = pkValue as? Int64 {
+                return String(int64Value)
+            }
+            if let numberValue = pkValue as? NSNumber {
+                return numberValue.stringValue
+            }
+            return nil
+        case .objectId:
+            return (pkValue as? ObjectId)?.stringValue
         default:
             return pkValue as? String
         }

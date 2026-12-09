@@ -158,6 +158,30 @@ public protocol CachedRealmsActor: Actor {
     func cachedRealm(for configuration: Realm.Configuration) async throws -> Realm
 }
 
+private enum CachedRealmsObjectTypesKeyCache {
+    private static let lock = NSLock()
+    private static var cache: [[ObjectIdentifier]: String] = [:]
+
+    static func key(for types: [ObjectBase.Type]?) -> String {
+        guard let types else { return "all" }
+        let identifiers = types.map { ObjectIdentifier($0) }
+        lock.lock()
+        if let cached = cache[identifiers] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let computed = "explicit:" + types
+            .map { "\($0.className()):\(String(reflecting: $0))" }
+            .sorted()
+            .joined(separator: ",")
+        lock.lock()
+        cache[identifiers] = computed
+        lock.unlock()
+        return computed
+    }
+}
+
 public extension CachedRealmsActor {
     nonisolated func captureStorageAdmission(for configuration: Realm.Configuration) -> RealmStorageAdmission {
         RealmStorageAdmission.capture(configuration: configuration) {
@@ -185,12 +209,7 @@ public extension CachedRealmsActor {
             storageIdentity = "file:"
         }
         // Automatic discovery and an explicit empty schema are different opens.
-        let objectTypes = configuration.objectTypes.map { types in
-            "explicit:" + types
-                .map { "\($0.className()):\(String(reflecting: $0))" }
-                .sorted()
-                .joined(separator: ",")
-        } ?? "all"
+        let objectTypes = CachedRealmsObjectTypesKeyCache.key(for: configuration.objectTypes)
         let encryptionFingerprint = configuration.encryptionKey.map {
             SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
         } ?? "none"
