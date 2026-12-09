@@ -386,8 +386,11 @@ public extension Realm {
         _isolation actor: isolated any Actor = #isolation,
         _ operation: () throws -> Result
     ) async throws -> Result {
-        guard ObjectiveCSupport.convert(object: self).actor != nil else {
+        guard let owner = ObjectiveCSupport.convert(object: self).actor as? any Actor else {
             fatalError("asyncWritePreservingOwnership requires an actor-isolated Realm")
+        }
+        guard (owner as AnyObject) === (actor as AnyObject) else {
+            fatalError("asyncWritePreservingOwnership must run on the Realm's owning actor")
         }
         return try await withoutActuallyEscaping(operation) { operation in
             try await RealmOwnedWriteBridge.perform(
