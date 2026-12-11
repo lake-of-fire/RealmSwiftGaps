@@ -1,5 +1,6 @@
 import SwiftUI
 import RealmSwift
+import Realm.Private
 
 //// From https://www.mongodb.com/docs/realm/sdk/swift/crud/threading/#std-label-ios-async-write
 //public extension Realm {
@@ -22,77 +23,100 @@ import RealmSwift
 //}
 
 public extension Realm {
+    /// A non-suspending boundary that requires its own transaction. Reject a
+    /// busy Realm before the SDK can raise an uncatchable Objective-C exception.
+    /// Use asyncWritePreservingOwnership when the caller can await admission.
+    @discardableResult
+    func writeIfAvailable<T>(_ block: () throws -> T) throws -> T {
+        guard !isInWriteTransaction else {
+            throw RealmWriteOwnershipError.transactionAlreadyOpen
+        }
+        let execution = try RealmWriteExecutionProtection.acquireSynchronousLease()
+        defer { execution?.release() }
+        try execution?.checkpoint()
+        beginWrite()
+        let admittedVersion = ObjectiveCSupport.convert(object: freeze())
+        func stillOwnsOpenWrite() -> Bool {
+            isInWriteTransaction
+                && ObjectiveCSupport.convert(object: freeze()) === admittedVersion
+        }
+        do {
+            try execution?.checkpoint()
+            let result = try block()
+            // Realm.write settles whichever transaction is open after its
+            // body. A notification may have opened a successor during a
+            // manual commit, so settle only the version admitted here.
+            if stillOwnsOpenWrite() {
+                try execution?.checkpoint()
+                try commitWrite()
+            }
+            return result
+        } catch {
+            if stillOwnsOpenWrite() { cancelWrite() }
+            throw error
+        }
+    }
+
+    /// Keep the hotfix spelling on the same version-aware ownership path.
+    @discardableResult
+    func writeProtectingExecution<Result>(_ operation: () throws -> Result) throws -> Result {
+        try writeIfAvailable(operation)
+    }
+
     @discardableResult
     func writeIfNeeded<T>(_ block: () throws -> T) throws -> T {
         if isInWriteTransaction {
             return try block()
         }
-        return try write(block)
+        return try writeIfAvailable(block)
     }
 
     @discardableResult
-    static func writeAsync<T: ThreadConfined>(_ passedObject: T, configuration: Realm.Configuration, block: @escaping ((Realm, T) -> Void)) -> Task<Void, Swift.Error> {
+    static func writeAsync<T: ThreadConfined>(_ passedObject: T, configuration: Realm.Configuration, block: @escaping ((Realm, T) throws -> Void)) -> Task<Void, Swift.Error> {
         let ref = ThreadSafeReference(to: passedObject)
         return Task { @RealmBackgroundActor in
-            do {
-                let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
-                try await RealmBackgroundActor.shared.write(in: realm) { realm in
-                    guard let object = realm.resolve(ref) else { return }
-                    block(realm, object)
-                }
+            try await RealmBackgroundActor.shared.write(configuration: configuration) { realm in
+                guard let object = realm.resolve(ref) else { return }
+                try block(realm, object)
             }
         }
     }
-    
+
     @discardableResult
-    static func writeAsync(configuration: Realm.Configuration, block: @escaping ((Realm) -> Void)) -> Task<Void, Swift.Error> {
+    static func writeAsync(configuration: Realm.Configuration, block: @escaping ((Realm) throws -> Void)) -> Task<Void, Swift.Error> {
         return Task { @RealmBackgroundActor in
-            do {
-                let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
-                try await RealmBackgroundActor.shared.write(in: realm) { realm in
-                    block(realm)
-                }
+            try await RealmBackgroundActor.shared.write(configuration: configuration) { realm in
+                try block(realm)
             }
         }
     }
-    
+
     @_unsafeInheritExecutor
-    static func asyncWrite(configuration: Realm.Configuration, block: @escaping ((Realm) -> Void)) async throws {
+    static func asyncWrite(configuration: Realm.Configuration, block: @escaping ((Realm) throws -> Void)) async throws {
         try await { @RealmBackgroundActor in
-            do {
-                let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
-                try await RealmBackgroundActor.shared.write(in: realm) { realm in
-                    block(realm)
-                }
+            try await RealmBackgroundActor.shared.write(configuration: configuration) { realm in
+                try block(realm)
             }
         }()
     }
-    
+
     @_unsafeInheritExecutor
-    static func asyncWrite<T: ThreadConfined>(_ passedObject: ThreadSafeReference<T>, configuration: Realm.Configuration, block: @escaping ((Realm, T) -> Void)) async throws {
+    static func asyncWrite<T: ThreadConfined>(_ passedObject: ThreadSafeReference<T>, configuration: Realm.Configuration, block: @escaping ((Realm, T) throws -> Void)) async throws {
         try await { @RealmBackgroundActor in
-            do {
-                let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
-                try await RealmBackgroundActor.shared.write(in: realm) { realm in
-                    guard let object = realm.resolve(passedObject) else { return }
-                    block(realm, object)
-                }
+            try await RealmBackgroundActor.shared.write(configuration: configuration) { realm in
+                guard let object = realm.resolve(passedObject) else { return }
+                try block(realm, object)
             }
         }()
     }
-    
+
     @_unsafeInheritExecutor
-    static func asyncWrite<T: ThreadConfined>(_ passedObjects: [ThreadSafeReference<T>], configuration: Realm.Configuration, block: @escaping ((Realm, T) -> Void)) async throws {
+    static func asyncWrite<T: ThreadConfined>(_ passedObjects: [ThreadSafeReference<T>], configuration: Realm.Configuration, block: @escaping ((Realm, T) throws -> Void)) async throws {
         try await { @RealmBackgroundActor in
-            do {
-                let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration) 
-                try await RealmBackgroundActor.shared.write(in: realm) { realm in
-                    let objects: [T] = passedObjects.compactMap {
-                        realm.resolve($0)
-                    }
-                    for object in objects {
-                        block(realm, object)
-                    }
+            try await RealmBackgroundActor.shared.write(configuration: configuration) { realm in
+                let objects = passedObjects.compactMap { realm.resolve($0) }
+                for object in objects {
+                    try block(realm, object)
                 }
             }
         }()
@@ -175,6 +199,19 @@ public extension Object {
         switch pkType {
         case .UUID:
             return (pkValue as? UUID)?.uuidString
+        case .int:
+            if let intValue = pkValue as? Int {
+                return String(intValue)
+            }
+            if let int64Value = pkValue as? Int64 {
+                return String(int64Value)
+            }
+            if let numberValue = pkValue as? NSNumber {
+                return numberValue.stringValue
+            }
+            return nil
+        case .objectId:
+            return (pkValue as? ObjectId)?.stringValue
         default:
             return pkValue as? String
         }

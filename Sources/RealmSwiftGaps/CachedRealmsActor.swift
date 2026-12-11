@@ -100,6 +100,21 @@ public final class RealmStorageAdmission: @unchecked Sendable {
         configuration: Realm.Configuration,
         currentStorageIdentity: () -> String
     ) throws {
+        // A captured open can create an inode before it reaches the SDK.
+        // Acquire outside the admission lock and revalidate after acquisition.
+        let needsReservation = lock.withLock { requiresCreation }
+        let execution = needsReservation ? try RealmWriteExecutionProtection.acquireSynchronousLease() : nil
+        defer { execution?.release() }
+        try execution?.checkpoint()
+        try Task.checkCancellation()
+        try reserveIfNeeded(configuration: configuration, currentStorageIdentity: currentStorageIdentity)
+        try execution?.checkpoint()
+    }
+
+    private func reserveIfNeeded(
+        configuration: Realm.Configuration,
+        currentStorageIdentity: () -> String
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
         guard storageIdentity == currentStorageIdentity() else {
@@ -158,11 +173,55 @@ public protocol CachedRealmsActor: Actor {
     func cachedRealm(for configuration: Realm.Configuration) async throws -> Realm
 }
 
+private final class CachedRealmsObjectTypesKeyCache: @unchecked Sendable {
+    static let shared = CachedRealmsObjectTypesKeyCache()
+    private let lock = NSLock()
+    private var cache: [[ObjectIdentifier]: String] = [:]
+
+    func key(for types: [ObjectBase.Type]?) -> String {
+        guard let types else { return "all" }
+        let identifiers = types.map { ObjectIdentifier($0) }
+        if let cached = lock.withLock({ cache[identifiers] }) { return cached }
+        let computed = "explicit:" + types
+            .map { "\($0.className()):\(String(reflecting: $0))" }
+            .sorted()
+            .joined(separator: ",")
+        lock.withLock { cache[identifiers] = computed }
+        return computed
+    }
+}
+
 public extension CachedRealmsActor {
     nonisolated func captureStorageAdmission(for configuration: Realm.Configuration) -> RealmStorageAdmission {
         RealmStorageAdmission.capture(configuration: configuration) {
             realmCacheKey(for: configuration)
         }
+    }
+
+    /// The caller captures this admission before suspension. Only its
+    /// own exclusive creation may advance a missing file to an actual inode.
+    func cachedRealm(
+        for configuration: Realm.Configuration,
+        storageAdmission: RealmStorageAdmission
+    ) async throws -> Realm {
+        try Task.checkCancellation()
+        try storageAdmission.admitCreation(configuration: configuration) {
+            realmCacheKey(for: configuration)
+        }
+        let realm = try await cachedRealm(for: configuration)
+        if let didOpenRealm = RealmStorageAdmissionObservation.didOpenRealm { await didOpenRealm() }
+        try Task.checkCancellation()
+        guard storageAdmission.matchesCurrentStorageIdentity({ realmCacheKey(for: configuration) }) else {
+            throw RealmBackgroundActorError.realmFileChangedDuringOpen
+        }
+        return realm
+    }
+
+    func prepareStorage(
+        for configuration: Realm.Configuration,
+        storageAdmission: RealmStorageAdmission
+    ) async throws {
+        _ = try await cachedRealm(for: configuration, storageAdmission: storageAdmission)
     }
 
     nonisolated func realmCacheKey(
@@ -185,12 +244,7 @@ public extension CachedRealmsActor {
             storageIdentity = "file:"
         }
         // Automatic discovery and an explicit empty schema are different opens.
-        let objectTypes = configuration.objectTypes.map { types in
-            "explicit:" + types
-                .map { "\($0.className()):\(String(reflecting: $0))" }
-                .sorted()
-                .joined(separator: ",")
-        } ?? "all"
+        let objectTypes = CachedRealmsObjectTypesKeyCache.shared.key(for: configuration.objectTypes)
         let encryptionFingerprint = configuration.encryptionKey.map {
             SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
         } ?? "none"
@@ -212,18 +266,19 @@ public extension CachedRealmsActor {
     }
 
     func cachedRealm(for configuration: Realm.Configuration) async throws -> Realm {
+        try Task.checkCancellation()
         let originalKey = realmCacheKey(for: configuration)
         let opensMissingFile = configuration.fileURL.map {
             !FileManager.default.fileExists(atPath: $0.standardizedFileURL.path)
         } ?? false
-        if let cachedRealm = await getCachedRealm(key: originalKey) {
-            guard realmCacheKey(for: configuration) == originalKey else {
-                throw RealmBackgroundActorError.realmFileChangedDuringOpen
-            }
-            return cachedRealm
+        let cachedRealm = await getCachedRealm(key: originalKey)
+        try Task.checkCancellation()
+        guard realmCacheKey(for: configuration) == originalKey else {
+            throw RealmBackgroundActorError.realmFileChangedDuringOpen
         }
+        if let cachedRealm { return cachedRealm }
 
-        let realm = try await Realm(configuration: configuration, actor: self)
+        let realm = try await RealmWriteExecutionProtection.openRealm(configuration: configuration, actor: self)
         let openedKey = realmCacheKey(for: configuration)
         guard opensMissingFile || openedKey == originalKey else {
             throw RealmBackgroundActorError.realmFileChangedDuringOpen
@@ -232,11 +287,13 @@ public extension CachedRealmsActor {
         // the admitted key across those awaits, rather than recomputing a new
         // identity and publishing an old Realm under the replacement's key.
         let existingRealm = await getCachedRealm(key: openedKey)
+        try Task.checkCancellation()
         guard realmCacheKey(for: configuration) == openedKey else {
             throw RealmBackgroundActorError.realmFileChangedDuringOpen
         }
         if let existingRealm { return existingRealm }
         await setCachedRealm(realm, key: openedKey)
+        try Task.checkCancellation()
         guard realmCacheKey(for: configuration) == openedKey else {
             throw RealmBackgroundActorError.realmFileChangedDuringOpen
         }

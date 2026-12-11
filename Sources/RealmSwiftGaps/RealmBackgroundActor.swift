@@ -53,83 +53,91 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     public func cachedRealm(
         for configuration: Realm.Configuration
     ) async throws -> RealmSwift.Realm {
+        try Task.checkCancellation()
         let key = realmCacheKey(for: configuration)
-        if let cachedRealm = cachedRealms[key] {
-            return cachedRealm
-        }
+        while true {
+            if let cachedRealm = cachedRealms[key] {
+                return cachedRealm
+            }
 
-        // A missing file may appear while its first open is suspended,
-        // changing the completed cache key. Coalesce that first creation by
-        // path, but keep existing-file opens keyed by resource ID so a file
-        // replaced during an open does not share the old file's Realm.
-        let pendingKey = realmCacheKey(
-            for: configuration, includingFileResourceIdentifier: false
-        )
-        if let pendingOpen = pendingRealmOpens[key]
-            ?? pendingRealmOpens[pendingKey] {
-            if let openObserver {
-                await openObserver(.joinedPendingOpen)
+            // A missing file may appear while its first open is suspended,
+            // changing the completed cache key. Coalesce that first creation by
+            // path, but keep existing-file opens keyed by resource ID so a file
+            // replaced during an open does not share the old file's Realm.
+            let pendingKey = realmCacheKey(
+                for: configuration, includingFileResourceIdentifier: false
+            )
+            if let pendingOpen = pendingRealmOpens[key]
+                ?? pendingRealmOpens[pendingKey] {
+                if let openObserver {
+                    await openObserver(.joinedPendingOpen)
+                }
+                do {
+                    let openedKey = try await pendingOpen.value
+                    try Task.checkCancellation()
+                    if let openObserver {
+                        await openObserver(.waiterResolvedPendingOpen)
+                    }
+                    try Task.checkCancellation()
+                    return try realmForCompletedOpen(key: openedKey, configuration: configuration)
+                } catch is CancellationError {
+                    // Preserve `@TaskLocal` execution protection for the initiator
+                    // while letting an uncancelled waiter retry under its own lease
+                    // if the initiator's lease expired or was denied.
+                    try Task.checkCancellation()
+                    guard realmCacheKey(for: configuration) == key else {
+                        throw RealmBackgroundActorError.realmFileChangedDuringOpen
+                    }
+                    continue
+                }
             }
-            let openedKey = try await pendingOpen.value
-            if let openObserver {
-                await openObserver(.waiterResolvedPendingOpen)
+
+            let opensMissingFile = configuration.fileURL.map {
+                !FileManager.default.fileExists(atPath: $0.standardizedFileURL.path)
+            } ?? false
+            let openKey = opensMissingFile ? pendingKey : key
+
+            // Publish on the owning actor while inheriting the initiator's
+            // `@TaskLocal` execution protection and retaining only a key in the
+            // completed Task so evicted Realm instances are not held alive.
+            let pendingTask = Task { () throws -> String in
+                // Only this actor-isolated task removes its slot. A retry can
+                // never rejoin a completed, cancelled initialization.
+                defer { self.pendingRealmOpens.removeValue(forKey: openKey) }
+                return try await self.openAndCacheRealmOnActor(
+                    configuration: configuration,
+                    expectedKey: key,
+                    opensMissingFile: opensMissingFile
+                )
             }
+            pendingRealmOpens[openKey] = pendingTask
+
+            let openedKey = try await pendingTask.value
+            try Task.checkCancellation()
             return try realmForCompletedOpen(key: openedKey, configuration: configuration)
         }
-
-        let opensMissingFile = configuration.fileURL.map {
-            !FileManager.default.fileExists(atPath: $0.standardizedFileURL.path)
-        } ?? false
-        let openKey = opensMissingFile ? pendingKey : key
-
-        // Publish on the owning actor. A completed Task retains only a key,
-        // never a live Realm that can outlast eviction or file replacement.
-        let pendingOpen = Task { () throws -> String in
-            let realm = try await RealmSwift.Realm(configuration: configuration, actor: self)
-            if let openObserver {
-                await openObserver(.openedBeforePublication)
-            }
-            // First creation changes the identity, but an existing file must
-            // still match the identity captured before the suspended open.
-            let openedKey = realmCacheKey(for: configuration)
-            guard opensMissingFile || openedKey == key else {
-                throw RealmBackgroundActorError.realmFileChangedDuringOpen
-            }
-            if cachedRealms[openedKey] == nil {
-                cachedRealms[openedKey] = realm
-            }
-            return openedKey
-        }
-        pendingRealmOpens[openKey] = pendingOpen
-        defer { pendingRealmOpens.removeValue(forKey: openKey) }
-
-        let openedKey = try await pendingOpen.value
-        return try realmForCompletedOpen(key: openedKey, configuration: configuration)
     }
 
-    public func cachedRealm(
-        for configuration: Realm.Configuration,
-        storageAdmission: RealmStorageAdmission
-    ) async throws -> Realm {
-        try Task.checkCancellation()
-        try storageAdmission.admitCreation(configuration: configuration) {
-            realmCacheKey(for: configuration)
+    private func openAndCacheRealmOnActor(
+        configuration: Realm.Configuration,
+        expectedKey: String,
+        opensMissingFile: Bool
+    ) async throws -> String {
+        let realm = try await RealmWriteExecutionProtection.openRealm(configuration: configuration, actor: self)
+        let openedKey = realmCacheKey(for: configuration)
+        if let openObserver {
+            await openObserver(.openedBeforePublication)
         }
-        let realm = try await cachedRealm(for: configuration)
-        if let didOpenRealm = RealmStorageAdmissionObservation.didOpenRealm { await didOpenRealm() }
-        guard storageAdmission.matchesCurrentStorageIdentity({ realmCacheKey(for: configuration) }) else {
+        // First creation changes the identity, but an existing file must
+        // still match the identity captured before the suspended open.
+        guard realmCacheKey(for: configuration) == openedKey,
+              opensMissingFile || openedKey == expectedKey else {
             throw RealmBackgroundActorError.realmFileChangedDuringOpen
         }
-        return realm
-    }
-
-    /// Read actors may prepare the captured store without receiving a Realm
-    /// belonging to this writer actor. They open their own instance afterward.
-    public func prepareStorage(
-        for configuration: Realm.Configuration,
-        storageAdmission: RealmStorageAdmission
-    ) async throws {
-        _ = try await cachedRealm(for: configuration, storageAdmission: storageAdmission)
+        if cachedRealms[openedKey] == nil {
+            cachedRealms[openedKey] = realm
+        }
+        return openedKey
     }
 
     private func realmForCompletedOpen(key: String, configuration: Realm.Configuration) throws -> Realm {
@@ -169,7 +177,9 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     }
     
     public func write(configuration: Realm.Configuration, operation: @escaping (Realm) throws -> Void) async throws {
+        try Task.checkCancellation()
         let realm = try await cachedRealm(for: configuration)
+        try Task.checkCancellation()
         try await write(in: realm, operation: operation)
     }
 
@@ -178,7 +188,9 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     }
 
     public func write<T: ThreadConfined>(_ reference: ThreadSafeReference<T>, configuration: Realm.Configuration, operation: @escaping (Realm, T) throws -> Void) async throws {
+        try Task.checkCancellation()
         let realm = try await cachedRealm(for: configuration)
+        try Task.checkCancellation()
         try await write(in: realm) { realm in
             guard let resolvedObject = realm.resolve(reference) else {
                 throw RealmBackgroundActorError.unableToResolveObject

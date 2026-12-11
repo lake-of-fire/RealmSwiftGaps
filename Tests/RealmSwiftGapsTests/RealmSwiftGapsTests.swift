@@ -64,6 +64,18 @@ private extension CachedRealmsActor where Self: Actor {
     }
 }
 
+@objc(GapsIntegerIdentityFixture)
+private final class IntegerIdentityFixture: Object {
+    @Persisted(primaryKey: true) var id: Int64 = 0
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+}
+
+@objc(GapsObjectIdentifierFixture)
+private final class ObjectIdentifierFixture: Object {
+    @Persisted(primaryKey: true) var id = ObjectId.generate()
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+}
+
 final class FirstCachedRealmObject: Object {
     @Persisted(primaryKey: true) var id = ""
     @Persisted var value = 0
@@ -72,6 +84,16 @@ final class FirstCachedRealmObject: Object {
 final class SecondCachedRealmObject: Object {
     @Persisted(primaryKey: true) var id = ""
 }
+
+#if DEBUG
+private final class RealmWriteLifecycleRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = [String]()
+
+    func append(_ event: String) { lock.withLock { storage.append(event) } }
+    var events: [String] { lock.withLock { storage } }
+}
+#endif
 
 private actor RealmOpenBarrier {
     nonisolated let publicationObserved = XCTestExpectation(description: "Realm open reached publication")
@@ -579,6 +601,48 @@ final class RealmSwiftGapsTests: XCTestCase {
         XCTAssertEqual(value, 73)
         XCTAssertTrue(caller.isCancelled)
     }
+
+#if DEBUG
+    @RealmBackgroundActor
+    func test_ownedWriteLifecycleObservationTracksRealRealmCommit() async throws {
+        let configuration = Realm.Configuration(
+            inMemoryIdentifier: UUID().uuidString,
+            objectTypes: [FirstCachedRealmObject.self]
+        )
+        let realm = try await Realm(configuration: configuration, actor: RealmBackgroundActor.shared)
+        let recorder = RealmWriteLifecycleRecorder()
+        let value = try await RealmWriteLifecycleObservation.$didAdmit.withValue({
+            recorder.append("admitted")
+        }) {
+            try await RealmWriteLifecycleObservation.$didStartBody.withValue({
+                recorder.append("body")
+            }) {
+                try await RealmWriteLifecycleObservation.$didSubmitCommit.withValue({
+                    recorder.append("commit-submitted")
+                }) {
+                    try await RealmWriteLifecycleObservation.$didSettle.withValue({
+                        recorder.append("settled")
+                    }) {
+                        try await realm.asyncWritePreservingOwnership {
+                            let object = FirstCachedRealmObject()
+                            object.id = "lifecycle-observed"
+                            object.value = 17
+                            realm.add(object)
+                            return object.value
+                        }
+                    }
+                }
+            }
+        }
+
+        XCTAssertEqual(value, 17)
+        XCTAssertEqual(realm.object(
+            ofType: FirstCachedRealmObject.self,
+            forPrimaryKey: "lifecycle-observed"
+        )?.value, 17)
+        XCTAssertEqual(recorder.events, ["admitted", "body", "commit-submitted", "settled"])
+    }
+#endif
 
     func test_publicOwnedWrite_synchronousCommitPreservesNotificationSuccessorTransaction() async throws {
         let owner = IndependentRealmWriteOwner()
@@ -1177,6 +1241,25 @@ final class RealmSwiftGapsTests: XCTestCase {
         await actor.removeCachedRealm(for: configuration)
     }
 
+    func test_staticReferenceBatch_propagatesErrorAndRollsBackAllMutations() async throws {
+        enum FixtureError: Error { case secondRow }
+        let configuration = Realm.Configuration(
+            inMemoryIdentifier: UUID().uuidString, objectTypes: [FirstCachedRealmObject.self]
+        )
+        let actor = RealmBackgroundActor.shared
+        addTeardownBlock { _ = await actor.removeCachedRealm(for: configuration) }
+        let references = try await actor.seedWriteBoundaryFixture(for: configuration)
+        do {
+            try await Realm.asyncWrite(references, configuration: configuration) { _, object in
+                object.value = 42
+                if object.id == "second" { throw FixtureError.secondRow }
+            }
+            XCTFail("The batch must propagate the body error")
+        } catch FixtureError.secondRow {}
+        let values = try await actor.readWriteBoundaryValues(for: configuration)
+        XCTAssertEqual(values, ["first": 0, "second": 0])
+    }
+
     func test_deletedReferences_preserveIndependentHelperContracts() async throws {
         let configuration = try diskConfigurations().current
         let actor = RealmBackgroundActor.shared
@@ -1348,6 +1431,21 @@ final class RealmSwiftGapsTests: XCTestCase {
         XCTAssertEqual(successorIdentifiers, ["replacement"])
     }
 
+    func test_missingFileCreation_rejectsReplacementBeforePublication() async throws {
+        let configurations = try diskConfigurations()
+        try await RealmBackgroundActor().createFixture(for: configurations.replacement, identifier: "replacement")
+        let barrier = RealmOpenBarrier()
+        defer { Task { await barrier.releaseAll() } }
+        let cache = RealmBackgroundActor { await barrier.observe($0) }
+        let owner = Task { try await cache.cachedObjectIdentifiers(for: configurations.current) }
+        await fulfillment(of: [barrier.publicationObserved], timeout: 5)
+        try replaceFile(current: configurations.current, replacement: configurations.replacement)
+        await barrier.releasePublication()
+        await assertFileChanged(owner)
+        let count = await cache.cachedRealmCount()
+        XCTAssertEqual(count, 0)
+    }
+
     func test_missingFileCreation_coalescesWaiterAfterFileAppears() async throws {
         let configurations = try diskConfigurations()
         let barrier = RealmOpenBarrier()
@@ -1446,6 +1544,36 @@ final class RealmSwiftGapsTests: XCTestCase {
             "file:\(firstURL.standardizedFileURL.path):"
         ))
         XCTAssertTrue(memoryKey.hasPrefix("memory:shared.realm|"))
+    }
+
+    func testManagedIntegerAndObjectIdentifierKeysHaveStableStringValues() throws {
+        let realm = try Realm(configuration: Realm.Configuration(
+            inMemoryIdentifier: UUID().uuidString,
+            objectTypes: [IntegerIdentityFixture.self, ObjectIdentifierFixture.self]
+        ))
+        let integer = IntegerIdentityFixture()
+        integer.id = -4_294_967_297
+        let object = ObjectIdentifierFixture()
+        try realm.write {
+            realm.add(integer)
+            realm.add(object)
+        }
+        XCTAssertEqual(integer.primaryKeyValue, "-4294967297")
+        XCTAssertEqual(object.primaryKeyValue, object.id.stringValue)
+    }
+
+    func testRealmCacheKeysNormalizeExplicitTypeOrderAcrossRepeatedLookups() {
+        let cache = TestRealmCache()
+        var original = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
+        original.objectTypes = [FirstCachedRealmObject.self, SecondCachedRealmObject.self]
+        var reversed = original
+        reversed.objectTypes = [SecondCachedRealmObject.self, FirstCachedRealmObject.self]
+        var subset = original
+        subset.objectTypes = [FirstCachedRealmObject.self]
+        let key = cache.realmCacheKey(for: original)
+        XCTAssertEqual(cache.realmCacheKey(for: reversed), key)
+        XCTAssertNotEqual(cache.realmCacheKey(for: subset), key)
+        XCTAssertEqual(cache.realmCacheKey(for: original), key)
     }
 
     func testRealmCacheKeysFenceConfigurationAuthority() async {

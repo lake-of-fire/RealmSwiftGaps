@@ -2,6 +2,192 @@ import XCTest
 import RealmSwift
 @testable import RealmSwiftGaps
 
+private final class SynchronousWriteLeaseState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var interrupted = false
+    private var released = false
+
+    func interrupt() { lock.withLock { interrupted = true } }
+    func release() { lock.withLock { released = true } }
+    var isReleased: Bool { lock.withLock { released } }
+    func checkpoint() throws {
+        if lock.withLock({ interrupted }) { throw CancellationError() }
+    }
+
+    var lease: RealmWriteExecutionLease {
+        RealmWriteExecutionLease(
+            checkpoint: { try self.checkpoint() },
+            installInterruptionHandler: { _ in },
+            release: { self.release() }
+        )
+    }
+}
+
+#if DEBUG
+private actor ContendedWriteOwner {
+    private var realm: Realm?
+
+    func begin(_ configuration: Realm.Configuration) async throws {
+        let realm = try await Realm(configuration: configuration, actor: self)
+        realm.beginWrite()
+        self.realm = realm
+    }
+
+    func release() {
+        if let realm, realm.isInWriteTransaction { realm.cancelWrite() }
+    }
+}
+#endif
+
+final class RealmWriteExecutionTests: XCTestCase {
+    private func realm() throws -> Realm {
+        var configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
+        configuration.objectTypes = [ReadLockedWriteRow.self]
+        return try Realm(configuration: configuration)
+    }
+
+#if DEBUG
+    @MainActor
+    func testProtectedCancellationRetainsLeaseUntilNativeRequestSettles() async throws {
+        let configuration = Realm.Configuration(
+            inMemoryIdentifier: UUID().uuidString, objectTypes: [ReadLockedWriteRow.self]
+        )
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let blocker = ContendedWriteOwner()
+        try await blocker.begin(configuration)
+        let state = SynchronousWriteLeaseState()
+        let submitted = expectation(description: "Native begin submitted")
+        let cancelled = expectation(description: "Cancellation observed before admission")
+        let task = Task { @MainActor in
+            try await RealmWriteExecutionProtection.$synchronousAcquisition.withValue({ state.lease }) {
+                try await RealmWriteSubmissionObservation.$willSubmit.withValue({ submitted.fulfill() }) {
+                    try await RealmWriteCancellationObservation.$didCancelBeforeAdmission.withValue({
+                        cancelled.fulfill()
+                    }) {
+                        try await realm.asyncWritePreservingOwnership {
+                            XCTFail("Cancelled caller entered its write")
+                        }
+                    }
+                }
+            }
+        }
+        await fulfillment(of: [submitted], timeout: 5)
+        XCTAssertTrue(realm.isPerformingAsynchronousWriteOperations)
+        task.cancel()
+        await fulfillment(of: [cancelled], timeout: 5)
+        XCTAssertFalse(state.isReleased)
+        await blocker.release()
+        do {
+            try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertTrue(state.isReleased)
+        XCTAssertFalse(realm.isInWriteTransaction)
+        XCTAssertFalse(realm.isPerformingAsynchronousWriteOperations)
+        XCTAssertTrue(realm.objects(ReadLockedWriteRow.self).isEmpty)
+    }
+#endif
+
+    func testWriteIfAvailableDoesNotJoinOrSettleForeignTransaction() throws {
+        let realm = try realm()
+        realm.beginWrite()
+        defer { if realm.isInWriteTransaction { realm.cancelWrite() } }
+        let row = ReadLockedWriteRow()
+        row.id = "foreign"
+        realm.add(row)
+        XCTAssertThrowsError(try realm.writeIfAvailable { XCTFail("Joined a foreign write") }) {
+            XCTAssertEqual($0 as? RealmWriteOwnershipError, .transactionAlreadyOpen)
+        }
+        XCTAssertTrue(realm.isInWriteTransaction)
+        XCTAssertEqual(realm.objects(ReadLockedWriteRow.self).first?.id, "foreign")
+    }
+
+    @MainActor
+    func testWriteIfAvailablePreservesNotificationSuccessorAfterBodyError() async throws {
+        enum FixtureError: Error { case afterCommit }
+        let realm = try realm()
+        var opened = false
+        let token = realm.observe { change, observed in
+            guard change == .didChange, !opened else { return }
+            opened = true
+            observed.beginWrite()
+            let row = ReadLockedWriteRow()
+            row.id = "successor"
+            observed.add(row)
+        }
+        defer {
+            token.invalidate()
+            if realm.isInWriteTransaction { realm.cancelWrite() }
+        }
+        XCTAssertThrowsError(try realm.writeIfAvailable { () -> Void in
+            let row = ReadLockedWriteRow()
+            row.id = "committed"
+            realm.add(row)
+            try realm.commitWrite()
+            throw FixtureError.afterCommit
+        }) { XCTAssertTrue($0 is FixtureError) }
+        XCTAssertTrue(opened)
+        XCTAssertTrue(realm.isInWriteTransaction)
+        guard realm.isInWriteTransaction else { return }
+        XCTAssertNotNil(realm.object(ofType: ReadLockedWriteRow.self, forPrimaryKey: "successor"))
+        realm.cancelWrite()
+        XCTAssertEqual(realm.objects(ReadLockedWriteRow.self).first?.id, "committed")
+    }
+
+    func testDeniedExecutionNeverStartsMutationAndCanRetry() throws {
+        let realm = try realm()
+        var ranBody = false
+        XCTAssertThrowsError(try RealmWriteExecutionProtection.$synchronousAcquisition.withValue({
+            throw CancellationError()
+        }) {
+            try realm.writeProtectingExecution { ranBody = true }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertFalse(ranBody)
+        XCTAssertFalse(realm.isInWriteTransaction)
+        try realm.writeProtectingExecution {
+            let row = ReadLockedWriteRow()
+            row.id = "retry"
+            realm.add(row)
+        }
+        XCTAssertEqual(realm.objects(ReadLockedWriteRow.self).count, 1)
+    }
+
+    func testInterruptionBeforeCommitRollsBackAndReleasesExecution() throws {
+        let realm = try realm()
+        let state = SynchronousWriteLeaseState()
+        XCTAssertThrowsError(try RealmWriteExecutionProtection.$synchronousAcquisition.withValue({ state.lease }) {
+            try realm.writeProtectingExecution {
+                XCTAssertFalse(state.isReleased)
+                let row = ReadLockedWriteRow()
+                row.id = "interrupted"
+                realm.add(row)
+                state.interrupt()
+            }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertTrue(state.isReleased)
+        XCTAssertFalse(realm.isInWriteTransaction)
+        XCTAssertTrue(realm.objects(ReadLockedWriteRow.self).isEmpty)
+    }
+
+    func testSuccessfulWriteRetainsExecutionThroughBodyAndCommits() throws {
+        let realm = try realm()
+        let state = SynchronousWriteLeaseState()
+        let result = try RealmWriteExecutionProtection.$synchronousAcquisition.withValue({ state.lease }) {
+            try realm.writeProtectingExecution {
+                XCTAssertFalse(state.isReleased)
+                let row = ReadLockedWriteRow()
+                row.id = "committed"
+                realm.add(row)
+                return 42
+            }
+        }
+        XCTAssertEqual(result, 42)
+        XCTAssertTrue(state.isReleased)
+        XCTAssertFalse(realm.isInWriteTransaction)
+        XCTAssertNotNil(realm.object(ofType: ReadLockedWriteRow.self, forPrimaryKey: "committed"))
+    }
+}
+
 @objc(ManabiRealmReadLockedWriteFixtureRow)
 private final class ReadLockedWriteRow: Object {
     override class func shouldIncludeInDefaultSchema() -> Bool { false }
@@ -136,6 +322,27 @@ private actor ReadLockedWriteFixture {
         XCTAssertTrue(target.objects(ReadLockedWriteRow.self).isEmpty)
     }
 
+    func singleLeaseAcrossBothStores() async throws {
+        let (source, target) = try await realms()
+        let calls = ReadLockSubmissionCounter()
+        let state = SynchronousWriteLeaseState()
+        try await RealmWriteExecutionProtection.$acquire.withValue({
+            XCTAssertEqual(calls.next(), 1, "Repeated acquisition under the source lock")
+            return state.lease
+        }) {
+            try await target.asyncWritePreservingOwnership(holdingReadLockIn: source) {
+                XCTAssertFalse(state.isReleased)
+                XCTAssertTrue(source.isInWriteTransaction)
+                XCTAssertTrue(target.isInWriteTransaction)
+                self.add("publication", value: 43, to: target)
+            }
+        }
+        XCTAssertTrue(state.isReleased)
+        XCTAssertFalse(source.isInWriteTransaction)
+        XCTAssertFalse(target.isInWriteTransaction)
+        XCTAssertEqual(target.objects(ReadLockedWriteRow.self).first?.value, 43)
+    }
+
     func sameStoreRejected() async throws {
         let (source, _) = try await realms()
         do {
@@ -203,6 +410,9 @@ final class RealmReadLockedWriteTests: XCTestCase {
     }
     func testCancellationWaitingForDestinationReleasesOnlyOwnedSource() async throws {
         try await Task { try await ReadLockedWriteFixture().cancellation(sourceOwner: false) }.value
+    }
+    func testReadLockedWriteUsesOneExecutionLeaseAcrossBothStores() async throws {
+        try await ReadLockedWriteFixture().singleLeaseAcrossBothStores()
     }
     func testIdenticalSourceAndDestinationRejectedBeforeAdmission() async throws {
         try await ReadLockedWriteFixture().sameStoreRejected()
