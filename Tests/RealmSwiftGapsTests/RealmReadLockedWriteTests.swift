@@ -46,6 +46,38 @@ final class RealmWriteExecutionTests: XCTestCase {
         return try Realm(configuration: configuration)
     }
 
+    @MainActor
+    func testOwnedCheckpointUsesOriginalLeaseBeforeSynchronousCommit() async throws {
+        let configuration = Realm.Configuration(
+            inMemoryIdentifier: UUID().uuidString, objectTypes: [ReadLockedWriteRow.self]
+        )
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let state = SynchronousWriteLeaseState()
+        let acquisitions = ReadLockSubmissionCounter()
+        do {
+            try await RealmWriteExecutionProtection.$acquire.withValue({
+                _ = acquisitions.next()
+                return state.lease
+            }) {
+                try await realm.asyncWriteWithExecutionCheckpoints { checkpoint in
+                    let row = ReadLockedWriteRow()
+                    row.id = "interrupted"
+                    realm.add(row)
+                    try checkpoint()
+                    state.interrupt()
+                    try checkpoint()
+                    XCTFail("An expired writer cannot submit a synchronous commit")
+                    try realm.commitWrite()
+                }
+            }
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(acquisitions.next(), 2)
+        XCTAssertTrue(state.isReleased)
+        XCTAssertFalse(realm.isInWriteTransaction)
+        XCTAssertTrue(realm.objects(ReadLockedWriteRow.self).isEmpty)
+    }
+
 #if DEBUG
     @MainActor
     func testProtectedCancellationRetainsLeaseUntilNativeRequestSettles() async throws {

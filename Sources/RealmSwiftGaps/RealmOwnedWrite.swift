@@ -157,13 +157,20 @@ private enum RealmOwnedWriteBridge {
     static func perform<Result>(
         actor: isolated any Actor,
         realm: RealmWriteUnchecked<Realm>,
-        operation: RealmWriteUnchecked<() throws -> Result>
+        operation: RealmWriteUnchecked<(() throws -> Void) throws -> Result>
     ) async throws -> RealmWriteUnchecked<Result> {
         try Task.checkCancellation()
         let executionLease = try await RealmWriteExecutionProtection.acquireLease()
         defer { executionLease?.release() }
         return try await performWithLease(
-            actor: actor, realm: realm, operation: operation, executionLease: executionLease
+            actor: actor, realm: realm,
+            operation: RealmWriteUnchecked {
+                try operation.value {
+                    try Task.checkCancellation()
+                    try executionLease?.checkpoint()
+                }
+            },
+            executionLease: executionLease
         )
     }
 
@@ -420,6 +427,17 @@ public extension Realm {
         _isolation actor: isolated any Actor = #isolation,
         _ operation: () throws -> Result
     ) async throws -> Result {
+        try await asyncWriteWithExecutionCheckpoints(_isolation: actor) { _ in try operation() }
+    }
+
+    /// Check the lease already protecting this transaction during long mutations
+    /// and immediately before a caller-owned synchronous commit. The checkpoint
+    /// cannot escape the write or acquire a second lease under a publication lock.
+    @discardableResult
+    func asyncWriteWithExecutionCheckpoints<Result>(
+        _isolation actor: isolated any Actor = #isolation,
+        _ operation: (() throws -> Void) throws -> Result
+    ) async throws -> Result {
         guard let owner = ObjectiveCSupport.convert(object: self).actor as? any Actor,
               (owner as AnyObject) === (actor as AnyObject) else {
             throw RealmWriteOwnershipError.differentOwningActor
@@ -437,6 +455,14 @@ public extension Realm {
     @_unsafeInheritExecutor
     func asyncWritePreservingOwnership<Result>(
         _ operation: () throws -> Result
+    ) async throws -> Result {
+        try await asyncWriteWithExecutionCheckpoints { _ in try operation() }
+    }
+
+    @discardableResult
+    @_unsafeInheritExecutor
+    func asyncWriteWithExecutionCheckpoints<Result>(
+        _ operation: (() throws -> Void) throws -> Result
     ) async throws -> Result {
         guard let owner = ObjectiveCSupport.convert(object: self).actor as? any Actor else {
             throw RealmWriteOwnershipError.differentOwningActor
