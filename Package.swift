@@ -13,7 +13,7 @@ let package = Package(
             targets: ["RealmSwiftGaps"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/aehlke/realm-swift.git", revision: "ea971ea2975f9e3cb2cce5ae9339db51e65f2191"),
+        .package(url: "https://github.com/aehlke/realm-swift.git", revision: "0009e696df500fc369f6de00a2e85cbbca6d9d42"),
     ],
     targets: [
         .target(
