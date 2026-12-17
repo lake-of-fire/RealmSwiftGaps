@@ -839,6 +839,18 @@ final class RealmSwiftGapsTests: XCTestCase {
         _ entryPoint: IndependentWriterEntryPoint,
         preCancelled: Bool = false
     ) async throws {
+#if DEBUG
+        try await RealmWriteExecutionProtection.$ignoreDefaultLeaseForTesting.withValue(true) {
+            try await exerciseUnprotectedCancellation(entryPoint, preCancelled: preCancelled)
+        }
+#else
+        try await exerciseUnprotectedCancellation(entryPoint, preCancelled: preCancelled)
+#endif
+    }
+
+    private func exerciseUnprotectedCancellation(
+        _ entryPoint: IndependentWriterEntryPoint, preCancelled: Bool
+    ) async throws {
         let configuration = try diskConfigurations().current
         let actor = RealmBackgroundActor.shared
         let references = try await actor.seedWriteBoundaryFixture(for: configuration)

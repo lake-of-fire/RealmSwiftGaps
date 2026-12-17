@@ -52,8 +52,17 @@ public enum RealmWriteExecutionProtection {
         return try acquisition?()
     }
 
+#if DEBUG
+    // A hosted test process can already have installed the application's
+    // synchronous lease. Only unprotected writer fixtures opt out of that default.
+    @TaskLocal static var ignoreDefaultLeaseForTesting = false
+#endif
+
     static func acquireLease() async throws -> RealmWriteExecutionLease? {
         if let acquire { return try await acquire() }
+#if DEBUG
+        if ignoreDefaultLeaseForTesting && synchronousAcquisition == nil { return nil }
+#endif
         return try acquireSynchronousLease()
     }
 
