@@ -1708,4 +1708,45 @@ final class RealmSwiftGapsTests: XCTestCase {
         await actor.removeCachedRealm(for: configuration)
     }
 
+    func testRealmCSVTextFieldApplyCSVValuesHandlesUnmanagedManagedFrozenAndInvalidatedLists() throws {
+        @objc(RealmCSVTextFieldTestObject)
+        final class TestCSVObject: Object, Identifiable {
+            @Persisted(primaryKey: true) var id = UUID()
+            @Persisted var tags = RealmSwift.List<String>()
+
+            override class func shouldIncludeInDefaultSchema() -> Bool { false }
+        }
+
+        // Unmanaged list
+        let unmanaged = TestCSVObject()
+        XCTAssertTrue(RealmCSVTextField<TestCSVObject>.applyCSVValues("a,b,c", to: unmanaged.tags))
+        XCTAssertEqual(Array(unmanaged.tags), ["a", "b", "c"])
+        XCTAssertFalse(RealmCSVTextField<TestCSVObject>.applyCSVValues("a,b,c", to: unmanaged.tags))
+
+        // Live managed list outside an explicit write transaction
+        let config = Realm.Configuration(
+            inMemoryIdentifier: "csv-textfield-\(UUID().uuidString)",
+            objectTypes: [TestCSVObject.self]
+        )
+        let realm = try Realm(configuration: config)
+        let managed = TestCSVObject()
+        try realm.write {
+            realm.add(managed)
+        }
+        XCTAssertTrue(RealmCSVTextField<TestCSVObject>.applyCSVValues("one,two", to: managed.tags))
+        XCTAssertEqual(Array(managed.tags), ["one", "two"])
+
+        // Frozen managed list
+        let frozen = managed.freeze()
+        XCTAssertTrue(RealmCSVTextField<TestCSVObject>.applyCSVValues("three,four", to: frozen.tags))
+        realm.refresh()
+        XCTAssertEqual(Array(managed.tags), ["three", "four"])
+
+        // Invalidated managed list
+        try realm.write {
+            realm.delete(managed)
+        }
+        XCTAssertFalse(RealmCSVTextField<TestCSVObject>.applyCSVValues("five", to: managed.tags))
+    }
+
 }
