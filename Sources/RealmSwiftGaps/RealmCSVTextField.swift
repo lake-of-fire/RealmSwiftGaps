@@ -20,6 +20,7 @@ public struct RealmCSVTextField<ObjectType>: View where ObjectType: RealmSwift.O
             .disableAutocorrection(true)
             .task {
                 Task { @MainActor in
+                    guard !object.isInvalidated, !objectValue.isInvalidated else { return }
                     realtimeValue = objectValue.joined(separator: ",")
                 }
             }
@@ -32,15 +33,44 @@ public struct RealmCSVTextField<ObjectType>: View where ObjectType: RealmSwift.O
                     scheduler: DispatchQueue.main
                 )
             ) { value in
-                if objectValue.joined(separator: ",") != value {
-                    let values = value.split(separator: ",").map { String($0) }
-                    objectValue.removeAll()
-                    objectValue.append(objectsIn: values)
-                    if let valueChanged = valueChanged {
-                        valueChanged(value)
-                    }
+                guard !object.isInvalidated else { return }
+                if Self.applyCSVValues(value, to: objectValue) {
+                    valueChanged?(value)
                 }
             }
+    }
+
+    static func applyCSVValues(_ value: String, to list: RealmSwift.List<String>) -> Bool {
+        guard !list.isInvalidated,
+              list.joined(separator: ",") != value else {
+            return false
+        }
+        let values = value.split(separator: ",").map { String($0) }
+        if list.realm != nil {
+            let target = list.isFrozen ? list.thaw() : list
+            guard let target,
+                  !target.isInvalidated,
+                  let realm = target.realm else {
+                return false
+            }
+            if realm.isInWriteTransaction {
+                target.removeAll()
+                target.append(objectsIn: values)
+            } else {
+                do {
+                    try realm.write {
+                        target.removeAll()
+                        target.append(objectsIn: values)
+                    }
+                } catch {
+                    return false
+                }
+            }
+        } else {
+            list.removeAll()
+            list.append(objectsIn: values)
+        }
+        return true
     }
     
     public init(_ title: String, object: ObjectType, objectValue: Binding<RealmSwift.List<String>>) {
