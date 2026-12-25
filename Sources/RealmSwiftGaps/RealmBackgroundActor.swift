@@ -35,12 +35,17 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     private var openObserver: (@Sendable (RealmCacheOpenEvent) async -> Void)?
     
     public var cachedRealms = [String: RealmSwift.Realm]()
+    private struct PendingRealmOpen {
+        let id: UUID
+        let task: Task<String, Error>
+    }
+
     // Realm's async actor-bound initializer suspends while the file/group is
     // opened.  A second caller can therefore enter this actor before the
     // first open has populated `cachedRealms`.  Keep the in-flight open on
     // the actor so startup callers share one initialization instead of
     // concurrently opening the same in-memory group.
-    private var pendingRealmOpens = [String: Task<String, Error>]()
+    private var pendingRealmOpens = [String: PendingRealmOpen]()
     
     public func getCachedRealm(key: String) async -> Realm? {
         return cachedRealms[key]
@@ -73,7 +78,7 @@ public actor RealmBackgroundActor: CachedRealmsActor {
                     await openObserver(.joinedPendingOpen)
                 }
                 do {
-                    let openedKey = try await pendingOpen.value
+                    let openedKey = try await pendingOpen.task.value
                     try Task.checkCancellation()
                     if let openObserver {
                         await openObserver(.waiterResolvedPendingOpen)
@@ -96,21 +101,27 @@ public actor RealmBackgroundActor: CachedRealmsActor {
                 !FileManager.default.fileExists(atPath: $0.standardizedFileURL.path)
             } ?? false
             let openKey = opensMissingFile ? pendingKey : key
+            let openID = UUID()
 
             // Publish on the owning actor while inheriting the initiator's
             // `@TaskLocal` execution protection and retaining only a key in the
             // completed Task so evicted Realm instances are not held alive.
             let pendingTask = Task { () throws -> String in
-                // Only this actor-isolated task removes its slot. A retry can
-                // never rejoin a completed, cancelled initialization.
-                defer { self.pendingRealmOpens.removeValue(forKey: openKey) }
+                // Only this actor-isolated task removes its slot if it still
+                // owns it. A retry can never rejoin a completed, cancelled open
+                // or evict a replacement open sharing the same key.
+                defer {
+                    if self.pendingRealmOpens[openKey]?.id == openID {
+                        self.pendingRealmOpens.removeValue(forKey: openKey)
+                    }
+                }
                 return try await self.openAndCacheRealmOnActor(
                     configuration: configuration,
                     expectedKey: key,
                     opensMissingFile: opensMissingFile
                 )
             }
-            pendingRealmOpens[openKey] = pendingTask
+            pendingRealmOpens[openKey] = PendingRealmOpen(id: openID, task: pendingTask)
 
             let openedKey = try await pendingTask.value
             try Task.checkCancellation()
@@ -161,11 +172,33 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     /// or coordinate another actor/process. An active transaction is never evicted.
     @discardableResult
     public func removeCachedRealm(for configuration: Realm.Configuration) -> Bool {
-        let key = realmCacheKey(for: configuration)
-        guard let realm = cachedRealms[key], !realm.isInWriteTransaction else { return false }
-        cachedRealms.removeValue(forKey: key)
-        realm.invalidate()
-        return true
+        let exactKey = realmCacheKey(for: configuration)
+        if configuration.fileURL == nil {
+            guard let realm = cachedRealms[exactKey], !realm.isInWriteTransaction else { return false }
+            cachedRealms.removeValue(forKey: exactKey)
+            realm.invalidate()
+            return true
+        }
+        let targetConfigKey = realmCacheKey(for: configuration, includingFileResourceIdentifier: false)
+        let matchingKeys = cachedRealms.keys.filter { cachedKey in
+            if cachedKey == exactKey { return true }
+            guard let cachedRealm = cachedRealms[cachedKey] else { return false }
+            return realmCacheKey(
+                for: cachedRealm.configuration,
+                includingFileResourceIdentifier: false
+            ) == targetConfigKey
+        }
+        guard !matchingKeys.isEmpty else { return false }
+        var removedAny = false
+        for matchingKey in matchingKeys {
+            guard let realm = cachedRealms[matchingKey], !realm.isInWriteTransaction else {
+                continue
+            }
+            cachedRealms.removeValue(forKey: matchingKey)
+            realm.invalidate()
+            removedAny = true
+        }
+        return removedAny
     }
 
     public func run(_ operation: @escaping () async throws -> Void) async {

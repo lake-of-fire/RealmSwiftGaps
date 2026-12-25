@@ -67,4 +67,37 @@ final class RealmConfigurationCacheIdentityTests: XCTestCase {
             _ = await actor.removeCachedRealm(for: configuration)
         }
     }
+
+    @RealmBackgroundActor
+    func testRemoveCachedRealmEvictsStaleInodeEntryAtSamePath() async throws {
+        let actor = RealmBackgroundActor.shared
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RealmCacheInodeEvict-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let realmURL = tempDir.appendingPathComponent("store.realm")
+        var config = Realm.Configuration(fileURL: realmURL)
+        config.objectTypes = [ConfigurationCacheIdentityFixture.self]
+
+        let originalRealm = try await actor.cachedRealm(for: config)
+        let originalKey = actor.realmCacheKey(for: config)
+        XCTAssertNotNil(await actor.getCachedRealm(key: originalKey))
+
+        // Replace the file at the same path with a distinct inode.
+        let replacementURL = tempDir.appendingPathComponent("replacement.realm")
+        var replacementConfig = Realm.Configuration(fileURL: replacementURL)
+        replacementConfig.objectTypes = [ConfigurationCacheIdentityFixture.self]
+        _ = try Realm(configuration: replacementConfig)
+        try FileManager.default.removeItem(at: realmURL)
+        try FileManager.default.moveItem(at: replacementURL, to: realmURL)
+
+        let replacementKey = actor.realmCacheKey(for: config)
+        XCTAssertNotEqual(originalKey, replacementKey)
+
+        let removed = await actor.removeCachedRealm(for: config)
+        XCTAssertTrue(removed)
+        XCTAssertNil(await actor.getCachedRealm(key: originalKey))
+        XCTAssertTrue(originalRealm.isInvalidated)
+    }
 }
