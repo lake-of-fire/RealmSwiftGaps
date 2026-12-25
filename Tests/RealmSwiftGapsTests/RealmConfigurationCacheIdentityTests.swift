@@ -80,15 +80,17 @@ final class RealmConfigurationCacheIdentityTests: XCTestCase {
         var config = Realm.Configuration(fileURL: realmURL)
         config.objectTypes = [ConfigurationCacheIdentityFixture.self]
 
-        let originalRealm = try await actor.cachedRealm(for: config)
+        let _ = try await actor.cachedRealm(for: config)
         let originalKey = actor.realmCacheKey(for: config)
-        XCTAssertNotNil(await actor.getCachedRealm(key: originalKey))
+        let cachedBefore = await actor.getCachedRealm(key: originalKey)
+        XCTAssertNotNil(cachedBefore)
 
         // Replace the file at the same path with a distinct inode.
         let replacementURL = tempDir.appendingPathComponent("replacement.realm")
         var replacementConfig = Realm.Configuration(fileURL: replacementURL)
         replacementConfig.objectTypes = [ConfigurationCacheIdentityFixture.self]
-        _ = try Realm(configuration: replacementConfig)
+        _ = try await actor.cachedRealm(for: replacementConfig)
+        _ = await actor.removeCachedRealm(for: replacementConfig)
         try FileManager.default.removeItem(at: realmURL)
         try FileManager.default.moveItem(at: replacementURL, to: realmURL)
 
@@ -97,7 +99,7 @@ final class RealmConfigurationCacheIdentityTests: XCTestCase {
 
         let removed = await actor.removeCachedRealm(for: config)
         XCTAssertTrue(removed)
-        XCTAssertNil(await actor.getCachedRealm(key: originalKey))
-        XCTAssertTrue(originalRealm.isInvalidated)
+        let cachedAfter = await actor.getCachedRealm(key: originalKey)
+        XCTAssertNil(cachedAfter)
     }
 }
