@@ -175,6 +175,7 @@ final class RealmCacheLookupBoundaryTests: XCTestCase {
         }
     }
 
+#if DEBUG
     func testCapturedOpenChecksCancellationAfterObservation() async throws {
         try await withFixture { _, cache, configuration in
             let admission = cache.captureStorageAdmission(for: configuration)
@@ -192,6 +193,7 @@ final class RealmCacheLookupBoundaryTests: XCTestCase {
             try await cache.open(configuration: configuration, admission: admission)
         }
     }
+#endif
 
     private func migrationConfiguration(
         from configuration: Realm.Configuration, probe: OpenMigrationLeaseProbe

@@ -9,6 +9,7 @@ public enum RealmBackgroundActorError: Error {
     case realmFileChangedDuringOpen
 }
 
+#if DEBUG
 // Instance-scoped suspension points for deterministic cache lifecycle tests.
 enum RealmCacheOpenEvent: Hashable, Sendable {
     case openedBeforePublication
@@ -21,6 +22,7 @@ enum RealmCacheOpenEvent: Hashable, Sendable {
 enum RealmStorageAdmissionObservation {
     @TaskLocal static var didOpenRealm: (@Sendable () async -> Void)? = nil
 }
+#endif
 
 @globalActor
 public actor RealmBackgroundActor: CachedRealmsActor {
@@ -28,11 +30,13 @@ public actor RealmBackgroundActor: CachedRealmsActor {
 
     public init() { }
 
+#if DEBUG
     init(openObserver: @escaping @Sendable (RealmCacheOpenEvent) async -> Void) {
         self.openObserver = openObserver
     }
 
     private var openObserver: (@Sendable (RealmCacheOpenEvent) async -> Void)?
+#endif
     
     public var cachedRealms = [String: RealmSwift.Realm]()
     private struct PendingRealmOpen {
@@ -74,15 +78,19 @@ public actor RealmBackgroundActor: CachedRealmsActor {
             )
             if let pendingOpen = pendingRealmOpens[key]
                 ?? pendingRealmOpens[pendingKey] {
+#if DEBUG
                 if let openObserver {
                     await openObserver(.joinedPendingOpen)
                 }
+#endif
                 do {
                     let openedKey = try await pendingOpen.task.value
                     try Task.checkCancellation()
+#if DEBUG
                     if let openObserver {
                         await openObserver(.waiterResolvedPendingOpen)
                     }
+#endif
                     try Task.checkCancellation()
                     return try realmForCompletedOpen(key: openedKey, configuration: configuration)
                 } catch is CancellationError {
@@ -136,9 +144,11 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     ) async throws -> String {
         let realm = try await RealmWriteExecutionProtection.openRealm(configuration: configuration, actor: self)
         let openedKey = realmCacheKey(for: configuration)
+#if DEBUG
         if let openObserver {
             await openObserver(.openedBeforePublication)
         }
+#endif
         // First creation changes the identity, but an existing file must
         // still match the identity captured before the suspended open.
         guard realmCacheKey(for: configuration) == openedKey,
