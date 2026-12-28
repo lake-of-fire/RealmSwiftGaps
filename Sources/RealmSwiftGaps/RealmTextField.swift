@@ -20,6 +20,7 @@ public struct RealmTextField<ObjectType>: View where ObjectType: RealmSwift.Obje
             .disableAutocorrection(true)
             .task {
                 Task { @MainActor in
+                    guard !object.isInvalidated else { return }
                     realtimeValue = objectValue
                 }
             }
@@ -32,6 +33,7 @@ public struct RealmTextField<ObjectType>: View where ObjectType: RealmSwift.Obje
                     scheduler: DispatchQueue.main
                 )
             ) { value in
+                guard !object.isInvalidated else { return }
                 if objectValue != value {
                     objectValue = value
                     if let valueChanged = valueChanged {

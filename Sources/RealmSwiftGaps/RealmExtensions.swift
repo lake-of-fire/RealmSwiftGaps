@@ -169,6 +169,7 @@ extension URL: FailableCustomPersistable {
 
 public extension Object {
     var primaryKeyValue: String? {
+        guard !isInvalidated else { return nil }
         guard let pkName = type(of: self).sharedSchema()?.primaryKeyProperty?.name else { return nil }
         guard let pkType = type(of: self).sharedSchema()?.primaryKeyProperty?.type else { return nil }
         guard let pkValue = self[pkName] else { return nil }
@@ -194,7 +195,7 @@ public extension Object {
     }
     
     func isSameObjectByPrimaryKey(as other: Object?) -> Bool {
-        guard let other = other else { return false }
+        guard !isInvalidated, let other = other, !other.isInvalidated else { return false }
         guard type(of: self) == type(of: other) else { return false }
         guard let pk1Value = self.primaryKeyValue else { return false }
         return !pk1Value.isEmpty && pk1Value == other.primaryKeyValue

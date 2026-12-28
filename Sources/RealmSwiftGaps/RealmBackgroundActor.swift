@@ -190,7 +190,9 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     public func removeCachedRealm(for configuration: Realm.Configuration) -> Bool {
         let exactKey = realmCacheKey(for: configuration)
         if configuration.fileURL == nil {
-            guard let realm = cachedRealms[exactKey], !realm.isInWriteTransaction else { return false }
+            guard let realm = cachedRealms[exactKey],
+                  !realm.isInWriteTransaction,
+                  !realm.isPerformingAsynchronousWriteOperations else { return false }
             cachedRealms.removeValue(forKey: exactKey)
             realm.invalidate()
             return true
@@ -207,7 +209,9 @@ public actor RealmBackgroundActor: CachedRealmsActor {
         guard !matchingKeys.isEmpty else { return false }
         var removedAny = false
         for matchingKey in matchingKeys {
-            guard let realm = cachedRealms[matchingKey], !realm.isInWriteTransaction else {
+            guard let realm = cachedRealms[matchingKey],
+                  !realm.isInWriteTransaction,
+                  !realm.isPerformingAsynchronousWriteOperations else {
                 continue
             }
             cachedRealms.removeValue(forKey: matchingKey)
