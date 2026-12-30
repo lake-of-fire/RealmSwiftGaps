@@ -35,9 +35,57 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     private var openObserver: (@Sendable (RealmCacheOpenEvent) async -> Void)?
     
     public var cachedRealms = [String: RealmSwift.Realm]()
-    private struct PendingRealmOpen {
+    private final class OneShotFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var consumed = false
+
+        func consume() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !consumed else { return false }
+            consumed = true
+            return true
+        }
+    }
+
+    private final class PendingRealmOpen: @unchecked Sendable {
         let id: UUID
         let task: Task<String, Error>
+        private let lock = NSLock()
+        private var activeCallers: Int
+        private var acceptsNewCallers = true
+
+        init(id: UUID, task: Task<String, Error>) {
+            self.id = id
+            self.task = task
+            self.activeCallers = 1
+        }
+
+        func addCaller() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard acceptsNewCallers else { return false }
+            activeCallers += 1
+            return true
+        }
+
+        func removeCaller(cancelIfLast: Bool) {
+            let shouldCancel: Bool
+            lock.lock()
+            if activeCallers > 0 {
+                activeCallers -= 1
+            }
+            if activeCallers == 0 && cancelIfLast {
+                acceptsNewCallers = false
+                shouldCancel = true
+            } else {
+                shouldCancel = false
+            }
+            lock.unlock()
+            if shouldCancel {
+                task.cancel()
+            }
+        }
     }
 
     // Realm's async actor-bound initializer suspends while the file/group is
@@ -58,8 +106,9 @@ public actor RealmBackgroundActor: CachedRealmsActor {
     public func cachedRealm(
         for configuration: Realm.Configuration
     ) async throws -> RealmSwift.Realm {
+        try Task.checkCancellation()
+        let key = realmCacheKey(for: configuration)
         while true {
-            let key = realmCacheKey(for: configuration)
             if let cachedRealm = cachedRealms[key] {
                 return cachedRealm
             }
@@ -76,18 +125,42 @@ public actor RealmBackgroundActor: CachedRealmsActor {
                 if let openObserver {
                     await openObserver(.joinedPendingOpen)
                 }
+                guard pendingOpen.addCaller() else {
+                    _ = try? await pendingOpen.task.value
+                    try Task.checkCancellation()
+                    guard realmCacheKey(for: configuration) == key else {
+                        throw RealmBackgroundActorError.realmFileChangedDuringOpen
+                    }
+                    continue
+                }
+                let release = OneShotFlag()
+                defer {
+                    if release.consume() {
+                        pendingOpen.removeCaller(cancelIfLast: false)
+                    }
+                }
                 do {
-                    let openedKey = try await pendingOpen.task.value
+                    let openedKey = try await withTaskCancellationHandler {
+                        try await pendingOpen.task.value
+                    } onCancel: {
+                        if release.consume() {
+                            pendingOpen.removeCaller(cancelIfLast: true)
+                        }
+                    }
                     try Task.checkCancellation()
                     if let openObserver {
                         await openObserver(.waiterResolvedPendingOpen)
                     }
+                    try Task.checkCancellation()
                     return try realmForCompletedOpen(key: openedKey, configuration: configuration)
                 } catch is CancellationError {
                     // Preserve `@TaskLocal` execution protection for the initiator
                     // while letting an uncancelled waiter retry under its own lease
                     // if the initiator's lease expired or was denied.
                     try Task.checkCancellation()
+                    guard realmCacheKey(for: configuration) == key else {
+                        throw RealmBackgroundActorError.realmFileChangedDuringOpen
+                    }
                     continue
                 }
             }
@@ -113,9 +186,22 @@ public actor RealmBackgroundActor: CachedRealmsActor {
                     opensMissingFile: opensMissingFile
                 )
             }
-            pendingRealmOpens[openKey] = PendingRealmOpen(id: openID, task: pendingTask)
+            let pendingOpen = PendingRealmOpen(id: openID, task: pendingTask)
+            pendingRealmOpens[openKey] = pendingOpen
 
-            let openedKey = try await pendingTask.value
+            let release = OneShotFlag()
+            defer {
+                if release.consume() {
+                    pendingOpen.removeCaller(cancelIfLast: false)
+                }
+            }
+            let openedKey = try await withTaskCancellationHandler {
+                try await pendingOpen.task.value
+            } onCancel: {
+                if release.consume() {
+                    pendingOpen.removeCaller(cancelIfLast: true)
+                }
+            }
             try Task.checkCancellation()
             return try realmForCompletedOpen(key: openedKey, configuration: configuration)
         }
