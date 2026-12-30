@@ -54,14 +54,18 @@ public struct RealmCSVTextField<ObjectType>: View where ObjectType: RealmSwift.O
                 return false
             }
             if realm.isInWriteTransaction {
+                guard !target.isInvalidated else { return false }
                 target.removeAll()
                 target.append(objectsIn: values)
             } else {
                 do {
-                    try realm.write {
+                    let didApply = try realm.writeIfAvailable {
+                        guard !target.isInvalidated else { return false }
                         target.removeAll()
                         target.append(objectsIn: values)
+                        return true
                     }
+                    return didApply
                 } catch {
                     return false
                 }
